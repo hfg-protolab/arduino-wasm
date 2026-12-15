@@ -155,7 +155,10 @@ function selectLibrariesByGraph(files: SourceFile[], libraries: LibraryEntry[]):
 //   dirs, then the project's and every library's include dirs (dependent libraries first);
 //   <x> the same without the file's dir first (it comes last).
 
-const PROJECT = "@src";
+/** The project's src/ and include/ in the LDF's virtual paths; the project builder's root is their parent. */
+const PROJECT = "@/src";
+const PROJECT_INC = "@/include";
+const PROJECT_ROOT = "@";
 const HEADER_RE = /\.(h|hpp)$/;
 const SRC_EXTS = ["c", "cc", "cpp", "cxx", "c++"];
 
@@ -179,6 +182,11 @@ interface Builder {
 export interface LdfOptions {
     /** The project's `lib_deps` (raw specs): PlatformIO's ProjectAsLibBuilder.process_dependencies. */
     libDeps?: string[];
+    /**
+     * Headers of the project's include/ directory (paths relative to it). PlatformIO's project
+     * builder searches [include, src]: a library included only from include/config.h is found.
+     */
+    projectIncludes?: SourceFile[];
 }
 
 const normAbs = (p: string) => {
@@ -212,6 +220,12 @@ function selectLibrariesPio(files: SourceFile[], libraries: LibraryEntry[], opts
         exists.add(p);
         includesOf.set(p, sorted(scanIncludes(f.content)));
     }
+    const hasInclude = !!opts.projectIncludes?.length;
+    for (const f of opts.projectIncludes ?? []) {
+        const p = `${PROJECT_INC}/${norm(f.path)}`;
+        exists.add(p);
+        includesOf.set(p, sorted(scanIncludes(f.content)));
+    }
     const builders: Builder[] = libraries.map((l) => ({
         lib: l,
         root: l.scan!.root,
@@ -234,7 +248,8 @@ function selectLibrariesPio(files: SourceFile[], libraries: LibraryEntry[], opts
         }
     }
     const base = [...builders].sort((a, b) => a.order - b.order);
-    const project: Builder = { lib: null, root: PROJECT, incDirs: [PROJECT], cliDirs: [], order: -1, processed: new Set(), deps: [], circular: [], dependent: false, built: false, depsProcessed: true, env: null };
+    const projectDirs = hasInclude ? [PROJECT_INC, PROJECT] : [PROJECT];
+    const project: Builder = { lib: null, root: PROJECT_ROOT, incDirs: projectDirs, cliDirs: [], order: -1, processed: new Set(), deps: [], circular: [], dependent: false, built: false, depsProcessed: true, env: null };
     const inBuilder = (b: Builder, p: string) => p.startsWith(b.root + "/");
     /** GetLibBuilders(): dependent builders first, otherwise PlatformIO's order. */
     const libBuilders = () => [...base].sort((a, b) => (a.dependent === b.dependent ? 0 : a.dependent ? -1 : 1));
@@ -243,7 +258,7 @@ function selectLibrariesPio(files: SourceFile[], libraries: LibraryEntry[], opts
     const modeOf = (b: Builder) => (b === project ? "deep" : (b.lib!.scan!.ldfMode ?? "chain"));
 
     const implicitIncludes = (self: Builder, searchFiles: string[]): string[] => {
-        if (!cache) cache = [PROJECT, ...libBuilders().flatMap((b) => b.incDirs)];
+        if (!cache) cache = [...projectDirs, ...libBuilders().flatMap((b) => b.incDirs)];
         const dirs = [...self.incDirs, ...cache];
         const result: string[] = [];
         const queue = [...searchFiles];

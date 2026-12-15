@@ -31,6 +31,9 @@ const CASES: Array<[string, string]> = [
     ["blink", "uno"],
     ["oled_uno", "uno"],
     ["multi", "uno"],
+    // PlatformIO's project layout: include/ (a header that pulls in Wire) and private libraries in lib/
+    ["projectdirs", "uno"],
+    ["projectdirs", "esp32dev"],
     ["blink", "nano"],
     ["blink", "nano-old"],
     ["blink", "mega"],
@@ -65,12 +68,15 @@ async function checkCase(sketch: string, board: string, m: BoardManifest, buildF
     expect(r.ok).toBe(true);
     const elfPath = `${m!.fs.cwd}/${m!.fs.buildDir}/firmware.elf`;
     const elf = r.intermediates!.get(elfPath)!;
-    const objs = linkObjects(m!, r.intermediates!, r.stats!.libraries);
-    // the wasm link's library order (LDF post-order)
-    const libs = r.stats!.libraries.map((n) => m!.libraries.find((l) => l.name === n)!).filter((l) => l.archive).map((l) => l.archive!.path);
-
-    // 1. native link over the same files
-    const native = nativeLink(PACK, m!, r.intermediates!, objs, libs);
+    // 1. native link over the same files: what the wasm link used (`r.link`: also libraries built
+    // in the browser — lib_deps, private lib/ ones), else the pack libraries in LDF post-order
+    const native = r.link
+        ? nativeLink(PACK, m!, r.intermediates!, r.link.objects, r.link.archives)
+        : nativeLink(
+              PACK, m!, r.intermediates!,
+              linkObjects(m!, r.intermediates!, r.stats!.libraries),
+              r.stats!.libraries.map((n) => m!.libraries.find((l) => l.name === n)).filter((l) => l?.archive).map((l) => l!.archive!.path),
+          );
     const why = compareWithNative(m!, elf, native);
     expect(why).toBeNull();
     if (diffCount(elf, native.elf)) console.log(`${sketch}.${board}: ELF equal to the native link up to the path of ld's own file symbols`);
