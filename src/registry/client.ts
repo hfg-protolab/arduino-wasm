@@ -14,6 +14,8 @@ import { sha256Hex } from "./tar";
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
 export const REGISTRY_API = "https://api.registry.platformio.org/v3/";
+/** Must start with `PlatformIO/`: the registry's download host refuses other clients (HTTP 403). */
+export const REGISTRY_USER_AGENT = "PlatformIO/6.2.0 (arduino-wasm)";
 export const TARBALL_CACHE = "arduino-wasm-registry-v1";
 
 export interface RegistryFile {
@@ -101,6 +103,15 @@ export class RegistryClient {
         return `${root}${path}${q ? `?${q}` : ""}`;
     }
 
+    /**
+     * Request headers. Talking to the registry directly (no `registryBase`, i.e. Node/Bun): the
+     * download host answers 403 to anything that does not identify as PlatformIO (since late
+     * 2026), so say so. Through a host route the host sets it (browsers cannot).
+     */
+    private headers(h: Record<string, string>): Record<string, string> {
+        return this.base ? h : { ...h, "user-agent": REGISTRY_USER_AGENT };
+    }
+
     downloadUrl(file: RegistryFile): string {
         if (this.base) return `${this.base}dl/${file.checksum.sha256}?url=${encodeURIComponent(file.download_url)}`;
         return file.download_url;
@@ -112,7 +123,7 @@ export class RegistryClient {
             p = (async () => {
                 let res: Response;
                 try {
-                    res = await this.fetchFn(url, { headers: { accept: "application/json" } });
+                    res = await this.fetchFn(url, { headers: this.headers({ accept: "application/json" }) });
                 } catch (e) {
                     throw new RegistryUnreachableError(`registry unreachable: ${(e as Error).message}`);
                 }
@@ -173,7 +184,7 @@ export class RegistryClient {
         const url = this.downloadUrl(file);
         let res: Response;
         try {
-            res = await this.fetchFn(url);
+            res = await this.fetchFn(url, { headers: this.headers({}) });
         } catch (e) {
             throw new RegistryUnreachableError(`registry unreachable: ${(e as Error).message}`);
         }
