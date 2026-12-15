@@ -52,7 +52,9 @@ import {
     WORK,
 } from "./common.ts";
 import { parseLdArgs, scriptRoots } from "./ldargs.ts";
-import { frameworkPackage, libsRoot, probe, projectDir } from "./probe.ts";
+import { FLAGS_MARK_D, FLAGS_MARK_I, FLAGS_MARK_W, postRank, type FlagPos } from "../src/flags";
+import { frameworkPackage, libsRoot, probe, probeLinesLog, projectDir } from "./probe.ts";
+import { buildRebuildIndex } from "./rebuild.ts";
 
 // ------------------------------------------------------------------------------------------
 // File store
@@ -342,19 +344,37 @@ async function buildBoard(cfg: PackConfig, b: BoardConfig, store: Store, opts: {
         const m = /^(?:-[A-Za-z]+=?)?(\/.*?)\/\.\.(\/|$)/.exec(a);
         if (m) mkdirs.add(m[1]!);
     };
-    const tmpl = (steps: string[][], src: string, obj: string, ccName: string) => {
+    /**
+     * `keepIncludes`: library -I dirs stay (the rebuild index's lines), else they become ${LIBINC}.
+     * `line`: PlatformIO's native command line of the step (with the probe's markers): where its
+     * CCFLAGS marker sits decides the per-group positions of project flags (`FlagPos.post`).
+     */
+    const tmpl = (steps: string[][], src: string, obj: string, ccName: string, topts: { keepIncludes?: boolean; line?: string } = {}) => {
         const cc = steps.find((s) => basename(s[0]!) === ccName);
         const as = steps.find((s) => basename(s[0]!) === "as");
         if (!cc || !as) throw new Error(`[${b.id}] -### lacks ${ccName}/as: ${steps.map((s) => basename(s[0]!)).join(",")}`);
         const out: string[] = [];
         let libinc = false;
+        // where PlatformIO put the project's build_flags (the probe's marker flags, left out)
+        const flagPos: FlagPos = {};
         for (let i = 1; i < cc.length; i++) {
             const a = cc[i]!;
             if (["-MD", "-MMD", "-MF", "-MQ", "-MT"].includes(a)) {
                 i++;
                 continue;
             }
-            if (a === "-I" && libIncDirsNative.has(cc[i + 1]!)) {
+            if (a === "-D" && cc[i + 1] === FLAGS_MARK_D) {
+                flagPos.d = out.length;
+                i++;
+                continue;
+            }
+            if (a === "-I" && cc[i + 1] === FLAGS_MARK_I) {
+                flagPos.i = out.length;
+                i++;
+                continue;
+            }
+            if (a === FLAGS_MARK_W) continue; // its place is read from the native line below
+            if (a === "-I" && libIncDirsNative.has(cc[i + 1]!) && !topts.keepIncludes) {
                 if (!libinc) out.push("${LIBINC}");
                 libinc = true;
                 i++;
@@ -391,21 +411,27 @@ async function buildBoard(cfg: PackConfig, b: BoardConfig, store: Store, opts: {
             noteDotDot(a);
             out.push(v(a));
         }
-        if (ccName === "cc1plus" && !libinc) throw new Error(`[${b.id}] no library -I in the sketch compile line`);
+        if (ccName === "cc1plus" && !libinc && !topts.keepIncludes) throw new Error(`[${b.id}] no library -I in the sketch compile line`);
+        if (topts.line) {
+            const post = projectFlagPositions(out, shellSplit(topts.line), v);
+            if (post) flagPos.post = post;
+        }
         const asOut: string[] = [];
         for (let i = 1; i < as.length; i++) {
             const a = as[i]!;
-            if (a === "-o") {
+            if (a === "-I" && as[i + 1] === FLAGS_MARK_I) {
+                i++; // the RISC-V driver passes -I to as too
+            } else if (a === "-o") {
                 asOut.push("-o", "${OBJ}");
                 i++;
             } else if (TMP_RE.test(a)) asOut.push("${ASM}");
             else asOut.push(v(a));
         }
         void obj;
-        return { cc: out, as: asOut, ccPath: cc[0]!, asPath: as[0]! };
+        return { cc: out, as: asOut, ccPath: cc[0]!, asPath: as[0]!, flagPos };
     };
-    const cpp = tmpl(cppSteps, "src/main.ino.cpp", `${bdir}/src/main.ino.cpp.o`, "cc1plus");
-    const c = tmpl(cSteps, "src/probe_c.c", `${bdir}/src/probe_c.c.o`, "cc1");
+    const cpp = tmpl(cppSteps, "src/main.ino.cpp", `${bdir}/src/main.ino.cpp.o`, "cc1plus", { line: mainLine });
+    const c = tmpl(cSteps, "src/probe_c.c", `${bdir}/src/probe_c.c.o`, "cc1", { line: cLine });
 
     // ---- link: collect2 argv → ld argv template + inputs
     const collect = linkSteps.find((s) => basename(s[0]!) === "collect2");
@@ -683,6 +709,28 @@ async function buildBoard(cfg: PackConfig, b: BoardConfig, store: Store, opts: {
     const headerIndex = buildHeaderIndex(b, store, mainArgv, proj, libIncDirsNative, v);
     const vheaders = new Map<string, string>();
     for (const h of headers) vheaders.set(v(h), h);
+    // ---- build_flags: the core's and the libraries' translation units, to compile them again
+    const rebuild = await buildRebuildIndex({
+        b,
+        proj,
+        bdir,
+        v,
+        lines: [...(existsSync(probeLinesLog(b.id)) ? readFileSync(probeLinesLog(b.id), "utf8").split("\n") : []), ...lines],
+        libraries,
+        archiveMembers: (vp) => {
+            if (lazy) {
+                const a = index.archives.find((x) => x.path === vp);
+                if (a) return a.members.map((mm) => mm.n);
+            }
+            // the copy in the pack (the probe's own may be gone: the assembler probe runs rebuild the project)
+            const ref = linkFiles.find((f) => f.path === vp) ?? libraries.find((l) => l.archive && v(join(proj, l.archive.path)) === vp)?.archive;
+            return ref ? readArchive(readBytes(join(store.dir, ref.file))).members.map((mm) => mm.name) : null;
+        },
+        bundled: new Set(headers.map((h) => resolvePath(h))),
+        driverSteps: (line) => driverSteps(b, line, proj),
+        tmpl,
+        put: (data, ext) => store.put(data, ext),
+    });
 
     for (const d of [join(toolchainRoot, "bin")]) mkdirs.add(d);
     const manifest: Omit<BoardManifest, "headers"> = {
@@ -698,7 +746,7 @@ async function buildBoard(cfg: PackConfig, b: BoardConfig, store: Store, opts: {
         env,
         tools,
         fs: { cwd: cfg.virtualRoots.project, srcDir: `${cfg.virtualRoots.project}/src`, buildDir: bdir, mkdirs: [...mkdirs].map(v).sort() },
-        compile: { cpp: { cc1plus: cpp.cc, as: cpp.as }, c: { cc1: c.cc, as: c.as } },
+        compile: { cpp: { cc1plus: cpp.cc, as: cpp.as, flagPos: cpp.flagPos }, c: { cc1: c.cc, as: c.as, flagPos: c.flagPos } },
         ...(compileAsm ? { compileAsm } : {}),
         registry: {
             platform: b.arch === "avr" ? "atmelavr" : b.arch === "esp8266" ? "espressif8266" : "espressif32",
@@ -710,6 +758,7 @@ async function buildBoard(cfg: PackConfig, b: BoardConfig, store: Store, opts: {
             libdepsDir: `.pio/libdeps/${env}`,
         },
         headerIndex,
+        rebuild,
         sourceDateEpoch: Number(pioEnv(cfg).SOURCE_DATE_EPOCH),
         libraries,
         link: { ld: ldArgv, files: linkFiles, ...(lazy ? { lazy } : {}) },
@@ -768,7 +817,7 @@ function builtinLibNames(): string[] {
  * incremental `pio run -v` of the probe project with two assembler files added, then `-###` of
  * those lines, templated like the C/C++ lines.
  */
-function asmTemplates(cfg: PackConfig, b: BoardConfig, proj: string, bdir: string, v: (s: string) => string, tmpl: (steps: string[][], src: string, obj: string, ccName: string) => { cc: string[]; as: string[] }): BoardManifest["compileAsm"] {
+function asmTemplates(cfg: PackConfig, b: BoardConfig, proj: string, bdir: string, v: (s: string) => string, tmpl: (steps: string[][], src: string, obj: string, ccName: string, topts?: { line?: string }) => { cc: string[]; as: string[]; flagPos: FlagPos }): BoardManifest["compileAsm"] {
     const logPath = join(WORK, "probe", `${b.id}.asm.log`);
     let log = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
     const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
@@ -794,7 +843,7 @@ function asmTemplates(cfg: PackConfig, b: BoardConfig, proj: string, bdir: strin
     writeFileSync(join(proj, "src/probe_asm_pp.S"), "");
     writeFileSync(join(proj, "src/probe_asm.s"), "");
     try {
-        const S = tmpl(driverSteps(b, lineS, proj), "src/probe_asm_pp.S", `${bdir}/src/probe_asm_pp.S.o`, "cc1");
+        const S = tmpl(driverSteps(b, lineS, proj), "src/probe_asm_pp.S", `${bdir}/src/probe_asm_pp.S.o`, "cc1", { line: lineS });
         // pio assembles .s with $AS itself (avr-as, xtensa-…-as) or through the gcc driver
         const direct = shellSplit(lines);
         const sSteps = /(^|-)as$/.test(basename(direct[0]!)) ? [direct] : driverSteps(b, lines, proj);
@@ -803,13 +852,15 @@ function asmTemplates(cfg: PackConfig, b: BoardConfig, proj: string, bdir: strin
         const sAs: string[] = [];
         for (let i = 1; i < as.length; i++) {
             const a = as[i]!;
-            if (a === "-o") {
+            if (a === "-I" && as[i + 1] === FLAGS_MARK_I) {
+                i++;
+            } else if (a === "-o") {
                 sAs.push("-o", "${OBJ}");
                 i++;
             } else if (a === "src/probe_asm.s") sAs.push("${SRC}");
             else sAs.push(v(a));
         }
-        return { S: { cc1: S.cc, as: S.as }, s: { as: sAs } };
+        return { S: { cc1: S.cc, as: S.as, flagPos: S.flagPos }, s: { as: sAs } };
     } finally {
         rmSync(join(proj, "src/probe_asm_pp.S"), { force: true });
         rmSync(join(proj, "src/probe_asm.s"), { force: true });
@@ -1091,6 +1142,7 @@ async function main() {
         add("headers", m.headers);
         if (m.pch) add("pch", [m.pch.gch]);
         if (m.headerIndex) add("headerIndex", [m.headerIndex]);
+        if (m.rebuild) add("rebuildIndex", [m.rebuild]);
         add("libraries", m.libraries.flatMap((l) => [...(l.archive ? [l.archive] : []), ...(l.objects ?? [])]));
         add("linkFiles", m.link.files);
         if (m.link.lazy) {
@@ -1122,3 +1174,35 @@ async function main() {
 }
 
 if (import.meta.main) await main();
+
+/**
+ * Per post-source GCC group, the template index where a project's CCFLAGS go (`FlagPos.post`):
+ * right after the group's last option that preceded the CCFLAGS marker in PlatformIO's native
+ * line (or was added by the driver itself, so not on the line), i.e. where the driver puts the
+ * project's options natively. `-std` is left out (CXXFLAGS/CFLAGS, not CCFLAGS). Null when the
+ * line has no marker (packs built before it).
+ */
+function projectFlagPositions(tmpl: string[], line: string[], v: (s: string) => string): Record<string, number> | null {
+    const mark = line.indexOf(FLAGS_MARK_W);
+    if (mark < 0) return null;
+    const before = new Set(line.slice(0, mark).map(v));
+    const after = new Set(line.slice(mark + 1).map(v));
+    const src = tmpl.indexOf("${SRC}");
+    const o = tmpl.lastIndexOf("-o");
+    const end = o > src ? o : tmpl.length;
+    const post: Record<string, number> = {};
+    const first: Record<string, number> = {};
+    for (let i = src + 1; i < end; i++) {
+        const a = tmpl[i]!;
+        const r = postRank(a);
+        if (r === null || r === 5) continue;
+        const width = a === "--param" ? 2 : 1;
+        first[r] ??= i;
+        // on the line before the block, or driver-added (not on the line at all): precedes it
+        if (before.has(a) || !after.has(a)) post[r] = i + width;
+        i += width - 1;
+    }
+    // a group whose platform options all follow the block: before the first of them
+    for (const [r, i] of Object.entries(first)) post[r] ??= i;
+    return Object.keys(post).length ? post : null;
+}

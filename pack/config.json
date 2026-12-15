@@ -1,6 +1,6 @@
 {
   "$comment": "Pack builder input. Boards and libraries are data: edit this file (or pass --config) to build a pack for another set. Library specs use PlatformIO package syntax; 'dir' groups libraries by arch like the AI Hub image (/opt/pio-libs/<dir>): 'all' = every board.",
-  "packVersion": "2026.11.22",
+  "packVersion": "2026.12.14",
   "sourceDate": "2026.11.20",
   "virtualRoots": {
     "packages": "/opt/pio/packages",
@@ -22,9 +22,11 @@
     { "id": "d1-mini", "name": "WeMos D1 mini", "platform": "espressif8266@4.2.1", "board": "d1_mini", "framework": "arduino", "arch": "esp8266", "toolchain": "esp8266", "chip": "esp8266", "lazyLink": true }
   ],
   "libraries": [
+    { "dir": "all", "spec": "adafruit/Adafruit BusIO@1.17.4" },
+    { "dir": "all", "spec": "adafruit/Adafruit GFX Library@1.13.0" },
+    { "dir": "all", "spec": "adafruit/Adafruit Unified Sensor@1.1.15" },
     { "dir": "all", "spec": "adafruit/Adafruit NeoPixel@1.15.5" },
     { "dir": "all", "spec": "adafruit/DHT sensor library@1.4.7" },
-    { "dir": "all", "spec": "adafruit/Adafruit Unified Sensor@1.1.15" },
     { "dir": "all", "spec": "marcoschwartz/LiquidCrystal_I2C@1.1.4" },
     { "dir": "all", "spec": "adafruit/Adafruit SSD1306@2.5.17" },
     { "dir": "avr", "spec": "arduino-libraries/Keyboard@1.0.6" },
