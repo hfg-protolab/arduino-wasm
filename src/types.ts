@@ -109,6 +109,11 @@ export interface CompileStats {
     libraries: string[];
     /** Registry libraries (lib_deps) built: name@version, and how many of their TUs came from the cache. */
     registry?: { libraries: string[]; compiled: number; cached: number };
+    /**
+     * Core and pack library units compiled again because the project's build_flags change them
+     * (groups: "FrameworkArduino", library names), and how many came from the cache.
+     */
+    rebuilt?: { groups: string[]; units: number; compiled: number; cached: number };
 }
 
 export type CompilePhase = "download" | "compile" | "link" | "done";

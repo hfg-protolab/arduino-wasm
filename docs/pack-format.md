@@ -124,6 +124,9 @@ interface BoardManifest {
     args: string[];                 // ["-include", "/pch/Arduino.h"]
   };
 
+  /** build_flags that reach the core and pack libraries: JSON RebuildIndex (see "Rebuilding with build_flags"). */
+  rebuild?: FileRef;
+
   /** Libraries a sketch may use (framework built-ins + allowed), in link/include order. */
   libraries: LibraryEntry[];
 
@@ -190,6 +193,48 @@ writes the manifest in PlatformIO's order).
 - `compileAsm`: `{ S: { cc1, as }, s: { as } }` — PlatformIO's lines for preprocessed (`.S`) and plain (`.s`) assembler, from an extra probe run, templated like `compile`.
 - `headerIndex`: a FileRef to JSON `{ dirs: string[], files: [dirIndex, relPath, sha32, size][] }` — every header below the framework's include roots (the sketch line's non-library `-I` dirs, then the compiler's system dirs, in search order), each stored as `files/<sha32>.h`.
 - `LibraryEntry.owner`: the registry owner of a pack library (its `.piopm`), for matching `lib_deps` specs.
+
+## Rebuilding with build_flags (`rebuild`)
+
+`pio run` compiles the Arduino core (`libFrameworkArduino.a`, a variant archive) and every
+library with the project's `build_flags`; the pack ships them precompiled without any. `rebuild`
+is a FileRef to JSON `RebuildIndex`, fetched only when a project has build_flags:
+
+```ts
+interface RebuildIndex {
+  strings: string[];                 // macro names (RebuildUnit.m)
+  templates: Array<{                 // -### of PlatformIO's own compile line, templated like compile.*
+    cc: "cc1plus" | "cc1" | null;    // null: plain .s (as only)
+    ccArgv: string[]; as: string[];  // ${SRC} ${OBJ} ${OBJDIR} ${DUMPBASE} ${ASM}; library -I dirs kept (no ${LIBINC})
+    kind: "cpp" | "c" | "S" | "s";
+  }>;
+  groups: Array<{
+    name: string;                    // "FrameworkArduino", "FrameworkArduinoVariant", a library name
+    library?: string;                // LibraryEntry.name: rebuilt only when the sketch uses the library
+    blob: FileRef;                   // .awb: the group's sources + every header its units include that the bundles lack
+    idents: string;                  // base64 of the sorted FNV-1a hashes of every identifier in the preprocessed units
+    units: Array<{
+      src: string;                   // ${SRC} (virtual)
+      obj: string;                   // ${OBJ}, relative to fs.cwd
+      t: number;                     // template
+      m: number[];                   // macros the unit's preprocessing expanded or tested (`-E -dU`)
+      archive?: string;              // virtual archive path + member index the object replaces,
+      member?: number;               //   else it replaces the library object `obj` (pioarduino)
+    }>;
+  }>;
+}
+```
+
+The runtime (`src/rebuild.ts`) compiles a unit again when a flag can change it — a code
+generation flag (`-O`, `-f`, `-m`, `-std`, `-include`, `-Wp,`) changes every unit; `-D`/`-U`
+change the units whose `m` names the macro, and every unit of a group whose `idents` has it (a
+macro name used as a plain identifier). Every other unit keeps the pack's object, which is what
+the native build produces for it too. New objects take the old ones' place: the archive is
+written again with the same member names and order (lazily linked archives: the resolver sees
+the new members' symbols), library objects are swapped by path. They are cached in Cache
+Storage by `sha256(pack, board, argv, blob)`. The builder takes the compile lines from every
+attempt of the probe (`probe/<board>.lines.log`), the macros and headers from a native
+`-E -dU -MD` of each line.
 
 ## LinkIndex (lazy linking, ESP32)
 

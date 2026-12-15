@@ -1,10 +1,14 @@
 # Libraries preinstalled in the pio-image (/opt/pio-libs/<dir>). Format: <storage dir> <pio
 # package spec>. Dependencies (Adafruit GFX, BusIO) are resolved at image build time. Keep in
 # sync with "libraries" in pack/config.json. ESP32Servo 3.2.1 supports Arduino-ESP32 3.x; on
-# ESP8266 Servo is part of the core (no extra library).
+# ESP8266 Servo is part of the core (no extra library). Dependencies are pinned and installed
+# first: installing a library pulls the newest version of an unpinned dependency that is not
+# there yet (an image rebuilt later would otherwise get other GFX/BusIO/Unified Sensor versions).
+all adafruit/Adafruit BusIO@1.17.4
+all adafruit/Adafruit GFX Library@1.13.0
+all adafruit/Adafruit Unified Sensor@1.1.15
 all adafruit/Adafruit NeoPixel@1.15.5
 all adafruit/DHT sensor library@1.4.7
-all adafruit/Adafruit Unified Sensor@1.1.15
 all marcoschwartz/LiquidCrystal_I2C@1.1.4
 all adafruit/Adafruit SSD1306@2.5.17
 avr arduino-libraries/Keyboard@1.0.6

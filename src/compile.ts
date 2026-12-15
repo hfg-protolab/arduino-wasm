@@ -8,10 +8,11 @@
  * Browser-safe. Tools run inline by default; pass `executor` (worker pool, worker.ts) to run
  * translation units in parallel.
  */
-import { readArchive, writeArchive, type ArMember } from "./ar";
+import { archiveSymbols, readArchive, writeArchive, type ArMember } from "./ar";
 import { readBundle } from "./bundle";
 import { ObjectCache, PackStore, PersistentObjectCache, sha256Hex, type StoreOptions } from "./cache";
 import { mapPath, parseDiagnostics, type DiagnosticContext } from "./diagnostics";
+import { insertAsFlags, insertFlags, parseBuildFlags, type FlagPos, type ParsedFlags } from "./flags";
 import { applyFlags, HeaderIndexResolver, libBuildDir, libraryArchive, libTemplate, loadLock, missingIncludes, registryLibraries, saveLock, tuKind, type LibTu } from "./libbuild";
 import { registryClient, RegistryUnreachableError, suggestForHeader, type RegistryClient } from "./registry/client";
 import { parsePlatformioIni, type PlatformioIni } from "./registry/ini";
@@ -25,7 +26,8 @@ import { elfToEsp8266Image } from "./esp8266-image";
 import { elfToIntelHex } from "./hex";
 import { inoToCpp, PreprocessUnsupportedError } from "./ino";
 import { scanIncludes, selectLibraries } from "./ldf";
-import type { BoardManifest, FileRef, IndexMember, LibraryEntry, LinkIndex, PackIndex, ToolName } from "./manifest";
+import type { BoardManifest, FileRef, IndexMember, LibraryEntry, LinkIndex, PackIndex, RebuildIndex, ToolName } from "./manifest";
+import { patchArchive, rebuildPlan, type RebuildJob } from "./rebuild";
 import { resolve, type ArchiveIndex, type ResolveInput } from "./resolve";
 import { formatSizeReport, sizeProblems, sizeReport } from "./size";
 import { elfSymbols, type ObjSymbol } from "./symbols";
@@ -81,6 +83,36 @@ class Compiler {
     private resolvers = new Map<string, HeaderIndexResolver>();
     private extras = new Map<string, { files: Map<string, Uint8Array>; add(path: string, data: Uint8Array): void }>();
     private locks = new Map<string, Promise<{ packages: InstalledPackage[]; warnings: string[] }>>();
+    private rebuildIndexes = new Map<string, Promise<RebuildIndex>>();
+    private blobs = new Map<string, Promise<Map<string, Uint8Array>>>();
+
+    /** The board's rebuild index (build_flags that reach the core and the pack libraries). */
+    rebuildIndex(m: BoardManifest): Promise<RebuildIndex> {
+        const ref = m.rebuild!;
+        let p = this.rebuildIndexes.get(ref.sha256);
+        if (!p) {
+            p = this.store.get(ref).then((d) => JSON.parse(new TextDecoder().decode(d)) as RebuildIndex);
+            p.catch(() => this.rebuildIndexes.delete(ref.sha256));
+            this.rebuildIndexes.set(ref.sha256, p);
+        }
+        return p;
+    }
+
+    /** An .awb blob as a tagged file set (path → bytes), once per session. */
+    blobFiles(ref: FileRef): Promise<Map<string, Uint8Array>> {
+        let p = this.blobs.get(ref.sha256);
+        if (!p) {
+            p = this.store.get(ref).then((d) => {
+                const map = new Map<string, Uint8Array>();
+                for (const e of readBundle(d)) map.set(e.path, e.data);
+                tagFileset(map, `blob:${ref.sha256}`);
+                return map;
+            });
+            p.catch(() => this.blobs.delete(ref.sha256));
+            this.blobs.set(ref.sha256, p);
+        }
+        return p;
+    }
 
     persistent(opts: { cacheStorage?: boolean }): PersistentObjectCache {
         return (this.persistentCache ??= new PersistentObjectCache(this.objects, opts));
@@ -360,14 +392,25 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
         files.push({ path: p, content: f.content });
     }
     const libDeps = ini?.env.libDeps ?? [];
-    const buildFlags = ini ? splitFlags(ini.env.buildFlags) : [];
+    // build_flags reach every translation unit, as in `pio run`: the sketch, lib_deps libraries
+    // and — compiled again (src/rebuild.ts) — the core and pack libraries whose output they change
+    let flags: ParsedFlags = parseBuildFlags(ini ? splitFlags(ini.env.buildFlags) : [], { cwd: m.fs.cwd, template: m.compile.cpp.cc1plus });
     if (ini) {
         for (const e of ini.errors) extraWarnings.push({ file: iniPath, line: e.line, column: null, message: e.message });
         if (ini.env.unsupported.length) extraWarnings.push({ file: iniPath, line: null, column: null, message: `ignored (not supported in the browser): ${ini.env.unsupported.join(", ")}` });
-        const ignoredFlags = buildFlags.filter((f) => !/^-[DU]/.test(f));
-        if (ignoredFlags.length) extraWarnings.push({ file: iniPath, line: null, column: null, message: `build_flags: only -D/-U are applied (to the sketch and lib_deps libraries; the precompiled core and pack libraries are not rebuilt); ignored: ${ignoredFlags.join(" ")}` });
+        if (flags.ignored.length) extraWarnings.push({ file: iniPath, line: null, column: null, message: `build_flags: not applied in the browser (linker flags, flags that select other system libraries): ${flags.ignored.join(" ")}` });
     }
-    const projectFlags = buildFlags.filter((f, i) => /^-[DU]/.test(f) || /^-[DU]$/.test(buildFlags[i - 1] ?? ""));
+    const hasFlags = flags.cpp.length + flags.c.length + flags.as.length > 0;
+    if (hasFlags && !m.rebuild) {
+        // a pack without the rebuild index: the sketch and lib_deps libraries get -D/-U only
+        const isDef = (a: string[], i: number) => a[i] === "-D" || a[i] === "-U" || a[i - 1] === "-D" || a[i - 1] === "-U";
+        const kept = (a: string[]) => a.filter((_, i) => isDef(a, i));
+        const dropped = [...new Set([...flags.cpp, ...flags.c].filter((_, i, a) => !isDef(a, i)))];
+        extraWarnings.push({ file: iniPath, line: null, column: null, message: `build_flags: this pack (${m.packVersion}) cannot compile the core and pack libraries again; only -D/-U are applied, to the sketch and lib_deps libraries${dropped.length ? `; ignored: ${dropped.join(" ")}` : ""}` });
+        flags = { ...flags, cpp: kept(flags.cpp), c: kept(flags.c), asmPp: kept(flags.asmPp), as: [], codegen: false };
+    }
+    /** The project's flags in a cc1/cc1plus template, by source kind (PlatformIO: CXXFLAGS/CFLAGS/ASPPFLAGS). */
+    const withFlags = (tmpl: string[], kind: "cpp" | "c" | "S", pos?: FlagPos) => insertFlags(tmpl, kind === "cpp" ? flags.cpp : kind === "c" ? flags.c : flags.asmPp, pos);
     const tus: Tu[] = [];
     let mainIno: string | null = null;
     try {
@@ -454,10 +497,23 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
         }
     }
 
+    // ---- core and pack libraries the flags change (compiled again, src/rebuild.ts)
+    let rebuildJobs: RebuildJob[] = [];
+    if (hasFlags && m.rebuild) {
+        try {
+            rebuildJobs = rebuildPlan(await c.rebuildIndex(m), flags, ldf.libraries);
+        } catch (e) {
+            return fail([err(`download failed: ${(e as Error).message}`)]);
+        }
+        if (rebuildJobs.length) stats.rebuilt = { groups: [...new Set(rebuildJobs.map((j) => j.group.name))], units: rebuildJobs.length, compiled: 0, cached: 0 };
+    }
+    const rebuildBlobs = [...new Map(rebuildJobs.map((j) => [j.group.blob.sha256, j.group.blob])).values()];
+
     // ---- downloads
-    const usePch = !!m.pch && opts.usePch !== false && tus.some((t) => t.pch);
-    const anyCpp = tus.some((t) => t.lang === "cpp") || libTus.some((t) => t.kind === "cpp");
-    const anyC = tus.some((t) => t.lang === "c") || libTus.some((t) => t.kind === "c" || t.kind === "S");
+    // the PCH was made without the project's flags (and `-include` must come before Arduino.h): off with build_flags
+    const usePch = !!m.pch && opts.usePch !== false && tus.some((t) => t.pch) && !hasFlags;
+    const anyCpp = tus.some((t) => t.lang === "cpp") || libTus.some((t) => t.kind === "cpp") || rebuildJobs.some((j) => j.template.cc === "cc1plus");
+    const anyC = tus.some((t) => t.lang === "c") || libTus.some((t) => t.kind === "c" || t.kind === "S") || rebuildJobs.some((j) => j.template.cc === "cc1");
     const needTools: ToolName[] = ["as", "ld", ...(anyCpp ? (["cc1plus"] as const) : []), ...(anyC ? (["cc1"] as const) : [])];
     const libObjects = ldf.libraries.flatMap((l) => l.objects ?? []);
     const refs: FileRef[] = [...needTools.flatMap((t) => [m.tools[t].js, m.tools[t].wasm]), ...m.headers, ...m.link.files, ...libArchives.map((l) => l.archive), ...libObjects];
@@ -465,7 +521,10 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
     if (m.link.lazy) refs.push(m.link.lazy.index, m.link.lazy.base);
     if (m.output.kind === "esp-image") refs.push(...m.output.images);
     if (m.output.kind === "esp8266-image") refs.push(m.output.eboot);
+    refs.push(...rebuildBlobs);
     expectDownloads(c.store, refs, pr);
+    const rebuildFilesP = Promise.all(rebuildBlobs.map(async (b) => [b.sha256, await c.blobFiles(b)] as const)).then((x) => new Map(x));
+    rebuildFilesP.catch(() => {});
     let toolsP: Record<string, Promise<LoadedTool>>;
     let headers: Map<string, Uint8Array>;
     let gch: Uint8Array | undefined;
@@ -487,7 +546,7 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
 
     // ---- compile
     const tCc = now();
-    const totalSteps = tus.length + libTus.length;
+    const totalSteps = tus.length + libTus.length + rebuildJobs.length;
     pr.phase("compile", 0, totalSteps);
     const srcFiles = new Map<string, Uint8Array>();
     const enc = new TextEncoder();
@@ -533,7 +592,7 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
     let done = 0;
     let failed = false;
     const missing: Array<{ header: string; file: string | null; line: number | null }> = [];
-    const exec = tus.length + libTus.length > 1 && opts.executor ? opts.executor : inlineExecutor;
+    const exec = totalSteps > 1 && opts.executor ? opts.executor : inlineExecutor;
     const objPath = (t: Tu) => `${m.fs.buildDir}/src/${t.path}.o`;
 
     // At most a few tool instances at once (each is a whole compiler with its own memory): inline
@@ -631,9 +690,9 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
             const tmpl = t.lang === "cpp" ? m.compile.cpp.cc1plus : m.compile.c.cc1;
             const asTmpl = t.lang === "cpp" ? m.compile.cpp.as : m.compile.c.as;
             const vars = { SRC: `src/${t.path}`, DUMPBASE: t.path.split("/").pop()!, OBJ: objPath(t), OBJDIR: dirOf(objPath(t)), ASM: `/tmp/tu${i}.s` };
-            let argv = expandArgs(projectFlags.length ? applyFlags(tmpl, projectFlags) : tmpl, vars, { LIBINC: ldf.includeArgs });
+            let argv = expandArgs(withFlags(tmpl, t.lang, (t.lang === "cpp" ? m.compile.cpp : m.compile.c).flagPos), vars, { LIBINC: ldf.includeArgs });
             if (t.pch && usePch) argv = [...m.pch!.args, ...argv];
-            const asArgv = expandArgs(asTmpl, vars);
+            const asArgv = expandArgs(insertAsFlags(asTmpl, flags.as), vars);
             const key = opts.cache === false ? null : await sha256Hex([m.packVersion, m.id, JSON.stringify(argv), JSON.stringify(asArgv), t.source, ...projectHeaders, regKey]);
             const hit = key ? c.objects.get(key) : undefined;
             if (hit) {
@@ -660,9 +719,14 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
             const asTmpl = base ? base.as : t.kind === "S" ? m.compileAsm!.S.as : m.compileAsm!.s.as;
             const cc: ToolName | null = t.kind === "cpp" ? "cc1plus" : t.kind === "c" || t.kind === "S" ? "cc1" : null;
             const vars = { SRC: t.src, DUMPBASE: t.src.split("/").pop()!, OBJ: t.obj, OBJDIR: dirOf(t.obj), ASM: `/tmp/lib${t.index}.s` };
-            const flags = [...projectFlags, ...l.build.flags];
-            const ccArgv = ccTmpl ? expandArgs(applyFlags(libTemplate(ccTmpl), flags, l.build.unflags), vars, { LIBINC: inc }) : [];
-            const asArgv = expandArgs(asTmpl, vars, { LIBINC: inc });
+            // the project's flags first, then the library's own (library.json build.flags/unflags)
+            // (libTemplate drops the project's `-I src`, which sits before every recorded position: the -I position moves back by 2)
+            const pos = base ? base.flagPos : m.compileAsm?.S.flagPos;
+            const srcAt = ccTmpl ? ccTmpl.findIndex((a, k) => a === "-I" && ccTmpl[k + 1] === "src") : -1;
+            const shift = (n?: number) => (n === undefined || srcAt < 0 || n <= srcAt ? n : n - 2);
+            const libPos = pos ? { d: shift(pos.d), i: shift(pos.i) } : undefined;
+            const ccArgv = ccTmpl ? expandArgs(applyFlags(withFlags(libTemplate(ccTmpl), t.kind === "s" ? "S" : t.kind, libPos), l.build.flags, l.build.unflags), vars, { LIBINC: inc }) : [];
+            const asArgv = expandArgs(t.kind === "s" ? asTmpl : insertAsFlags(asTmpl, flags.as), vars, { LIBINC: inc });
             const key = opts.cache === false ? null : await sha256Hex(["lib-v1", m.packVersion, m.id, JSON.stringify(ccArgv), JSON.stringify(asArgv), pkgOf(l).sha256, regKey]);
             const hit = key ? await c.persistent(opts).get(key) : undefined;
             if (hit) {
@@ -682,6 +746,40 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
             stats.compiled++;
             stats.registry!.compiled++;
             objects.set(t.obj, obj);
+            if (key) await c.persistent(opts).set(key, obj);
+            pr.phase("compile", ++done, totalSteps);
+        }),
+        ...rebuildJobs.map(async (j, i) => {
+            const { unit: u, template: t } = j;
+            let blob: Map<string, Uint8Array>;
+            try {
+                blob = (await rebuildFilesP).get(j.group.blob.sha256)!;
+            } catch (e) {
+                log.push(`download failed: ${(e as Error).message}`);
+                failed = true;
+                return;
+            }
+            const vars = { SRC: u.src, DUMPBASE: u.src.split("/").pop()!, OBJ: u.obj, OBJDIR: dirOf(u.obj), ASM: `/tmp/rb${i}.s` };
+            const ccArgv = t.cc ? expandArgs(withFlags(t.ccArgv, t.kind === "s" ? "S" : t.kind, t.flagPos), vars) : [];
+            const asArgv = expandArgs(insertAsFlags(t.as, flags.as), vars);
+            const key = opts.cache === false ? null : await sha256Hex(["rebuild-v1", m.packVersion, m.id, JSON.stringify(ccArgv), JSON.stringify(asArgv), j.group.blob.sha256]);
+            const hit = key ? await c.persistent(opts).get(key) : undefined;
+            if (hit) {
+                stats.cached++;
+                stats.rebuilt!.cached++;
+                objects.set(u.obj, hit);
+                pr.phase("compile", ++done, totalSteps);
+                return;
+            }
+            pr.label(j.group.name);
+            const obj = await runTu({ cc: t.cc, ccArgv, asArgv, asm: t.cc ? vars.ASM : u.src, obj: u.obj, objDir: dirOf(u.obj), files: [headers, srcFiles, blob], label: j.group.name });
+            if (!obj) {
+                failed = true;
+                return;
+            }
+            stats.compiled++;
+            stats.rebuilt!.compiled++;
+            objects.set(u.obj, obj);
             if (key) await c.persistent(opts).set(key, obj);
             pr.phase("compile", ++done, totalSteps);
         }),
@@ -725,6 +823,19 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
     } catch (e) {
         return fail([err(`download failed: ${(e as Error).message}`)]);
     }
+    // objects compiled again with the project's flags replace the pack's: library objects by
+    // path, archive members (libFrameworkArduino.a, library archives) by archive and index
+    const rebuiltObj = new Map<string, Uint8Array>();
+    const rebuiltMembers = new Map<string, Map<number, Uint8Array>>(); // absolute archive path → member → object
+    for (const j of rebuildJobs) {
+        const data = objects.get(j.unit.obj)!;
+        if (j.unit.archive === undefined) rebuiltObj.set(j.unit.obj, data);
+        else (rebuiltMembers.get(j.unit.archive) ?? rebuiltMembers.set(j.unit.archive, new Map()).get(j.unit.archive)!).set(j.unit.member!, data);
+    }
+    const patched = (absPath: string, data: Uint8Array) => {
+        const r = rebuiltMembers.get(absPath);
+        return r ? patchArchive(data, r) : data;
+    };
     // pio's link line: library objects (lib_archive = no) first, in build order, then the sketch's
     const libObjs: Array<readonly [string, Uint8Array]> = [];
     const archives: Array<readonly [string, Uint8Array]> = []; // absolute path → bytes, link order
@@ -732,20 +843,21 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
     for (const l of ldf.libraries) {
         const ro = regObjects.get(l);
         if (ro) for (const o of ro) libObjs.push([o.path, o.data]);
-        for (const o of l.objects ?? []) libObjs.push([o.path, packLibObjs.find(([p]) => p === o.path)![1]]);
+        for (const o of l.objects ?? []) libObjs.push([o.path, rebuiltObj.get(o.path) ?? packLibObjs.find(([p]) => p === o.path)![1]]);
         const ra = regArchives.get(l);
         if (ra) {
             archives.push([`${m.fs.cwd}/${ra.path}`, ra.data]);
             archivePaths.push(ra.path);
         }
         if (l.archive) {
-            archives.push([`${m.fs.cwd}/${l.archive.path}`, packArchives.find(([p]) => p === `${m.fs.cwd}/${l.archive!.path}`)![1]]);
+            const abs = `${m.fs.cwd}/${l.archive.path}`;
+            archives.push([abs, patched(abs, packArchives.find(([p]) => p === abs)![1])]);
             archivePaths.push(l.archive.path);
         }
     }
     const objList = [...libObjs.map(([p]) => p), ...tus.map(objPath)];
     const sketchObjs = new Map(tus.map((t) => [objPath(t), objects.get(objPath(t))!]));
-    const linkFiles = new Map<string, Uint8Array>(await linkFilesP);
+    const linkFiles = new Map<string, Uint8Array>((await linkFilesP).map(([p, d]) => [p, patched(p, d)] as const));
     for (const [p, d] of archives) linkFiles.set(p, d);
     for (const [p, d] of libObjs) linkFiles.set(`${m.fs.cwd}/${p}`, d);
     for (const [p, d] of sketchObjs) linkFiles.set(`${m.fs.cwd}/${p}`, d);
@@ -759,7 +871,7 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
         }
         const tRes = now();
         const objBytes = new Map<string, Uint8Array>([...libObjs, ...sketchObjs]);
-        const { archives: mini, linked, fetched } = await lazyArchives(c, m, lz, objList.map((p) => objBytes.get(p)!), archives, pr.bytes);
+        const { archives: mini, linked, fetched } = await lazyArchives(c, m, lz, objList.map((p) => objBytes.get(p)!), archives, pr.bytes, rebuiltMembers);
         for (const [p, d] of mini) {
             linkFiles.set(p, d);
             intermediates?.set(p, d);
@@ -781,7 +893,9 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
     if (intermediates) {
         for (const [p, d] of libObjs) intermediates.set(`${m.fs.cwd}/${p}`, d);
         for (const [p, d] of sketchObjs) intermediates.set(`${m.fs.cwd}/${p}`, d);
-        for (const [p, d] of archives) if (!p.startsWith(`${m.fs.cwd}/${m.fs.buildDir}/lib`) || [...regArchives.values()].some((a) => `${m.fs.cwd}/${a.path}` === p)) intermediates.set(p, d);
+        for (const [p, d] of archives) if (!p.startsWith(`${m.fs.cwd}/${m.fs.buildDir}/lib`) || [...regArchives.values()].some((a) => `${m.fs.cwd}/${a.path}` === p) || rebuiltMembers.has(p)) intermediates.set(p, d);
+        // a rebuilt framework archive that is not lazily linked (AVR libFrameworkArduino.a)
+        if (!lazyP) for (const p of rebuiltMembers.keys()) if (linkFiles.has(p)) intermediates.set(p, linkFiles.get(p)!);
         intermediates.set(`${m.fs.cwd}/${elfPath}`, elf);
     }
 
@@ -892,6 +1006,8 @@ async function lazyArchives(
     objs: Uint8Array[],
     libs: ReadonlyArray<readonly [string, Uint8Array]>,
     onBytes: (n: number) => void,
+    /** Members compiled again with the project's build_flags: archive path → member index → object. */
+    rebuilt: Map<string, Map<number, Uint8Array>> = new Map(),
 ): Promise<{ archives: Map<string, Uint8Array>; linked: number; fetched: number }> {
     const { index, base } = lz;
     const S = index.strings;
@@ -899,9 +1015,20 @@ async function lazyArchives(
     let memoIdx = archiveIndexMemo.get(index);
     if (!memoIdx) archiveIndexMemo.set(index, (memoIdx = new Map()));
     const archIdx = (ai: number): ArchiveIndex => {
+        const a = index.archives[ai]!;
+        const repl = rebuilt.get(a.path);
+        if (repl) {
+            // members compiled again: their own symbols and armap entries (not memoized)
+            const armap: Array<[string, number]> = [];
+            a.members.forEach((mm, mi) => {
+                const r = repl.get(mi);
+                if (r) for (const s of archiveSymbols(r) ?? []) armap.push([s, mi]);
+                else mm.a?.forEach((s) => armap.push([S[s]!, mi]));
+            });
+            return { members: a.members.map((mm, mi) => (repl.has(mi) ? { name: mm.n, size: repl.get(mi)!.length, syms: safeSyms(repl.get(mi)!) } : { name: mm.n, size: mm.s, syms: indexSyms(mm, S) })), armap };
+        }
         let x = memoIdx.get(ai);
         if (!x) {
-            const a = index.archives[ai]!;
             const armap: Array<[string, number]> = [];
             a.members.forEach((mm, mi) => mm.a?.forEach((s) => armap.push([S[s]!, mi])));
             x = { members: a.members.map((mm) => ({ name: mm.n, size: mm.s, syms: indexSyms(mm, S) })), armap };
@@ -923,7 +1050,8 @@ async function lazyArchives(
         const ai = Number(path.slice(1));
         for (const mi of ms) need.push({ ai, mi, mm: index.archives[ai]!.members[mi]! });
     }
-    const missing = need.filter((x) => !base.has(x.mm.h));
+    const isRebuilt = (ai: number, mi: number) => !!rebuilt.get(index.archives[ai]!.path)?.has(mi);
+    const missing = need.filter((x) => !base.has(x.mm.h) && !isRebuilt(x.ai, x.mi));
     const fetchedData = new Map<string, Uint8Array>();
     const refOf = (mm: IndexMember): FileRef => ({ file: `files/${mm.h}.o`, size: mm.s, sha256: mm.h });
     // bounded parallelism: hundreds of small files
@@ -941,11 +1069,13 @@ async function lazyArchives(
         const ms = res.members.get(`#${ai}`) ?? [];
         const members: ArMember[] = [];
         const armapOf = new Map<ArMember, string[]>();
+        const repl = rebuilt.get(a.path);
         for (const mi of ms) {
             const mm = a.members[mi]!;
-            const am: ArMember = { name: mm.n, data: base.get(mm.h) ?? fetchedData.get(mm.h)! };
+            const r = repl?.get(mi);
+            const am: ArMember = { name: mm.n, data: r ?? base.get(mm.h) ?? fetchedData.get(mm.h)! };
             members.push(am);
-            armapOf.set(am, (mm.a ?? []).map((s) => S[s]!));
+            armapOf.set(am, r ? (archiveSymbols(r) ?? []) : (mm.a ?? []).map((s) => S[s]!));
         }
         archives.set(a.path, members.length ? writeArchive(members, { symbols: (mm) => armapOf.get(mm) ?? [] }) : writeArchive([], { symbols: "none" }));
     });

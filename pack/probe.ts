@@ -8,8 +8,9 @@
  * line (flags for the sketch, .c files), the archive of every library, the link line and the
  * "Dependency Graph". Libraries whose probe TU does not compile are dropped and the build retried.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { FLAGS_MARK_D, FLAGS_MARK_I, FLAGS_MARK_W } from "../src/flags";
 import { availableParallelism } from "node:os";
 import { type BoardConfig, LIBS, pioEnv, type PackConfig, PIO, PKG, pool, run, runAsync, shellSplit, toolchainPackage, WORK } from "./common.ts";
 
@@ -23,6 +24,11 @@ export interface LibraryDir {
 export const libsRoot = () => LIBS;
 export const projectDir = (board: string) => join(WORK, "probe", board);
 export const probeLog = (board: string) => join(WORK, "probe", `${board}.log`);
+/**
+ * The compile lines of every attempt of the probe: a retry keeps .pio and SCons only recompiles
+ * what changed, so the last log lacks most core and library lines (the rebuild index needs them).
+ */
+export const probeLinesLog = (board: string) => join(WORK, "probe", `${board}.lines.log`);
 
 export function frameworkPackage(arch: string): string {
     if (arch === "avr") return "framework-arduino-avr";
@@ -98,16 +104,27 @@ export async function probe(cfg: PackConfig, b: BoardConfig, opts: { force?: boo
     for (let attempt = 0; attempt < 8; attempt++) {
         rmSync(join(dir, "src"), { recursive: true, force: true });
         mkdirSync(join(dir, "src"), { recursive: true });
-        writeFileSync(join(dir, "platformio.ini"), platformioIni(cfg, b));
+        // marker flags: where PlatformIO puts a project's build_flags in each compile line (the
+        // pack's templates record the position and drop them; an unused macro and a missing
+        // include dir change no object)
+        writeFileSync(join(dir, "platformio.ini"), `${platformioIni(cfg, b)}build_flags = -D${FLAGS_MARK_D} -I${FLAGS_MARK_I} ${FLAGS_MARK_W}\n`);
         writeFileSync(join(dir, "src/main.ino"), "void setup() {\n}\n\nvoid loop() {\n}\n");
         writeFileSync(join(dir, "src/probe_c.c"), "int probe_c(int x) { return x + 1; }\n");
         for (const t of tus) writeFileSync(join(dir, "src", t.file), `#include <Arduino.h>\n#include <${t.header}>\n`);
         // a retry keeps .pio: SCons rebuilds only what changed (a framework build is minutes on 3.x)
-        if (attempt === 0) rmSync(join(dir, ".pio"), { recursive: true, force: true });
+        if (attempt === 0) {
+            rmSync(join(dir, ".pio"), { recursive: true, force: true });
+            // the assembler probe (build.ts asmTemplates) caches its log: a new probe starts it over
+            rmSync(join(WORK, "probe", `${b.id}.asm.log`), { force: true });
+        }
         console.log(`[${b.id}] pio run -v (attempt ${attempt + 1}, ${tus.length} probe TUs)`);
         const r = run(PIO, ["run", "-v", "-e", b.id], { cwd: dir, env: pioEnv(cfg) });
         const log = r.stdout + r.stderr;
         writeFileSync(logPath, log);
+        // (object paths with spaces are quoted: "…/Adafruit BusIO/x.cpp.o")
+        const compileLines = log.split("\n").filter((l) => / -o (?:"[^"]*\.o"|\S+\.o) -c /.test(l));
+        if (attempt === 0) writeFileSync(probeLinesLog(b.id), "");
+        appendFileSync(probeLinesLog(b.id), compileLines.map((l) => `${l}\n`).join(""));
         const failed = /\*\*\* \[\.pio\/build\/[^/]+\/src\/probe_/.test(log);
         // pioarduino links every library object (lib_archive = no): a library that cannot link in
         // the board's default configuration (Zigbee without ZigbeeMode, …) fails the whole link.
