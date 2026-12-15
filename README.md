@@ -66,6 +66,13 @@ if (res.missingHeaders) suggest(res.missingHeaders); // [{ header, file, line, s
 - Registry corpus (`CORPUS_REGISTRY_TOP=30 CORPUS_REGISTRY_EXAMPLES=2`, uno/esp32dev/esp32-c3/nodemcu, 184 cases): 119 byte-identical to `pio run`, 55 fail in both, 10 open: FastLED on uno (the AVR wasm `cc1plus` traps, `call_indirect` signature mismatch), FastLED ×2 on esp32dev (264 B less flash), RadioLib ×2 on nodemcu (`chain+` approximated as `chain`), ArduinoJson ×2 and FastLED Animartrix on nodemcu (2-byte codegen difference in the sketch TU), SH110X/ST7796S on esp32dev (`pio run` itself fails at `checkprogsize`).
 - For a library dialog: `searchLibraries(registryBase, query, { platform })`, `parsePlatformioIni`, `setLibDeps`, `serializeLibDep`.
 
+## Project layout: `include/` and `lib/`
+
+Besides the sketch (`src/`, or files without a directory), a request may carry PlatformIO's other project directories, built as in `pio run`:
+
+- **`include/<…>.h`** (headers): on the project sources' command line before `src/` (`-Iinclude -Isrc`), only when present; the LDF also follows the libraries they include. Libraries do not see it, as natively.
+- **`lib/<name>/…`** (private libraries, any files incl. `library.json` / `library.properties`): PlatformIO's `PROJECT_LIB_DIR` — a library storage the LDF searches before `lib_deps`, each library compiled in the browser like a registry one (their own include dir only, `lib_archive` as configured). At most 16 MB in all.
+
 ## `build_flags`
 
 `build_flags` of the platformio.ini (`[env]` plus the first `[env:*]`) apply like in `pio run`: to the sketch, to `lib_deps` libraries, **and to the Arduino core and the pack's libraries** — e.g. `-DARDUINO_USB_MODE=1 -DARDUINO_USB_CDC_ON_BOOT=1` for an ESP32-S3/C3 board whose only USB port is the chip's own (Serial is then `HWCDCSerial`, which lives in the core), or `-DCORE_DEBUG_LEVEL=5`.

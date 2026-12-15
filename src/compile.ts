@@ -16,7 +16,7 @@ import { insertAsFlags, insertFlags, parseBuildFlags, type FlagPos, type ParsedF
 import { applyFlags, HeaderIndexResolver, libBuildDir, libraryArchive, libTemplate, loadLock, missingIncludes, registryLibraries, saveLock, tuKind, type LibTu } from "./libbuild";
 import { registryClient, RegistryUnreachableError, suggestForHeader, type RegistryClient } from "./registry/client";
 import { parsePlatformioIni, type PlatformioIni } from "./registry/ini";
-import { splitFlags, type RegistryLibrary } from "./registry/library";
+import { libraryFromPackage, splitFlags, type RegistryLibrary } from "./registry/library";
 import { itemsInList } from "./registry/manifest";
 import { LibraryProblemError, problemMessage, resolveLibDeps, unpackPackage, type InstalledPackage } from "./registry/resolve";
 import { expandArgs, loadTool, runTool, tagFileset, type LoadedTool, type RunOptions, type RunResult } from "./driver";
@@ -70,6 +70,12 @@ export interface CompileResult extends CompileResponse {
 }
 
 const FILE_RE = /^[A-Za-z0-9_\-.][A-Za-z0-9_\-. /]*\.(ino|pde|cpp|c|h|hpp)$/;
+/** A header of the project's include/ directory (PlatformIO: `-Iinclude` for the project's sources). */
+const INCLUDE_RE = /^[A-Za-z0-9_\-.][A-Za-z0-9_\-. /]*\.(h|hh|hpp|hxx|inc|tcc|ipp)$/;
+/** A file of a private library under lib/<name>/ (sources, headers, its manifest, anything it ships). */
+const LIBFILE_RE = /^[A-Za-z0-9_\-.][A-Za-z0-9_\-. +/]*$/;
+/** Private libraries: at most this much in all (they are compiled in the browser). */
+const MAX_LOCAL_LIB_BYTES = 16 * 1024 * 1024;
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
 class Compiler {
@@ -373,8 +379,14 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
     }
 
     // ---- request → project files (+ platformio.ini)
-    const own = new Map<string, string>(); // "src/<p>" → caller path
+    const own = new Map<string, string>(); // "src/<p>", "include/<p>", "lib/<name>/<p>" → caller path
     const files: SourceFile[] = [];
+    // PlatformIO's project layout besides src/: include/ (project headers) and lib/<name>/
+    // (private libraries, found by the LDF like any other library, compiled like lib_deps ones)
+    const includeFiles: SourceFile[] = [];
+    const localLibs = new Map<string, Map<string, Uint8Array>>();
+    let localBytes = 0;
+    const encLocal = new TextEncoder();
     let ini: PlatformioIni | null = null;
     let iniPath = "platformio.ini";
     for (const f of request.files) {
@@ -383,6 +395,29 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
             if (ini) return fail([err(`file "${f.path}" is there twice`)]);
             ini = parsePlatformioIni(f.content);
             iniPath = f.path;
+            continue;
+        }
+        if (top.startsWith("include/")) {
+            const p = top.slice("include/".length);
+            if (!INCLUDE_RE.test(p) || p.split("/").some((s) => s === "." || s === "..")) return fail([err(`file "${f.path}": include/ holds headers (.h, .hpp, …) with a relative path`)]);
+            if (own.has(`include/${p}`)) return fail([err(`file "${f.path}" is there twice`)]);
+            own.set(`include/${p}`, f.path);
+            includeFiles.push({ path: p, content: f.content });
+            continue;
+        }
+        if (top.startsWith("lib/")) {
+            const rest = top.slice("lib/".length);
+            const slash = rest.indexOf("/");
+            const name = slash > 0 ? rest.slice(0, slash) : "";
+            const p = rest.slice(slash + 1);
+            if (!name || !p || !LIBFILE_RE.test(rest) || rest.split("/").some((s) => s === "." || s === "..")) return fail([err(`file "${f.path}": a private library's files go under lib/<name>/`)]);
+            if (own.has(`lib/${rest}`)) return fail([err(`file "${f.path}" is there twice`)]);
+            own.set(`lib/${rest}`, f.path);
+            const data = encLocal.encode(f.content);
+            localBytes += data.byteLength;
+            if (localBytes > MAX_LOCAL_LIB_BYTES) return fail([err(`the libraries under lib/ are larger than ${MAX_LOCAL_LIB_BYTES >> 20} MB`)]);
+            if (!localLibs.has(name)) localLibs.set(name, new Map());
+            localLibs.get(name)!.set(p, data);
             continue;
         }
         const p = top.replace(/^src\//, "");
@@ -469,12 +504,36 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
         }
         regLibs = regLibs.filter((l) => !l.incompatible);
     }
-    const pkgOf = (l: RegistryLibrary) => installed.find((p) => `${m.fs.cwd}/${m.registry!.libdepsDir}/${p.dirName}` === l.build.root)!;
+    // ---- private libraries (lib/<name>/): PlatformIO's PROJECT_LIB_DIR, a library storage
+    // searched before the libdeps one; built from their sources like registry libraries
+    const localPkgs = new Map<string, { requestedBy: string; sha256: string }>(); // build root → identity
+    if (localLibs.size) {
+        if (!m.registry) return failProblem({ kind: "libUnsupported", spec: `lib/${[...localLibs.keys()][0]}`, reason: `this pack (${m.packVersion}) cannot build libraries` });
+        const names = [...localLibs.keys()].sort();
+        const local: RegistryLibrary[] = [];
+        for (const [i, name] of names.entries()) {
+            const libFiles = localLibs.get(name)!;
+            const l = libraryFromPackage(libFiles, { name, version: "0.0.0", dirName: name }, {
+                frameworks: [m.registry.framework],
+                platform: m.registry.platform,
+                storage: `${m.fs.cwd}/lib`,
+                cliStorage: "lib",
+                order: 140000 + i,
+            });
+            if (l.incompatible) continue; // soft compat mode: PlatformIO leaves it out too
+            const hash = await sha256Hex([...[...libFiles.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).flatMap(([k, v]) => [k, String(v.byteLength), new TextDecoder().decode(v)])]);
+            localPkgs.set(l.build.root, { requestedBy: `lib/${name}`, sha256: hash });
+            local.push(l);
+        }
+        regLibs = [...local, ...regLibs];
+    }
+    const pkgOf = (l: RegistryLibrary): { requestedBy: string; sha256: string } =>
+        localPkgs.get(l.build.root) ?? installed.find((p) => `${m.fs.cwd}/${m.registry!.libdepsDir}/${p.dirName}` === l.build.root)!;
 
     // ---- libraries (LDF over the pack's and the registry's)
     const projectForLdf: SourceFile[] = [...tus.map((t) => ({ path: t.path, content: t.source })), ...files.filter((f) => /\.(h|hpp)$/.test(f.path))];
     const allLibs = regLibs.length ? [...m.libraries, ...regLibs.map((l) => l.entry)] : m.libraries;
-    const ldf = selectLibraries(projectForLdf, allLibs, { libDeps });
+    const ldf = selectLibraries(projectForLdf, allLibs, { libDeps, projectIncludes: includeFiles });
     stats.libraries = ldf.libraries.map((l) => l.name);
     const usedReg = ldf.libraries.map((e) => regLibs.find((l) => l.entry === e)).filter((x): x is RegistryLibrary => !!x);
     for (const l of usedReg) if (l.unsupported) return failProblem({ kind: "libUnsupported", spec: pkgOf(l).requestedBy, reason: l.unsupported });
@@ -552,7 +611,11 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
     const enc = new TextEncoder();
     for (const f of files) srcFiles.set(`${m.fs.srcDir}/${f.path}`, enc.encode(f.content));
     for (const t of tus) srcFiles.set(`${m.fs.srcDir}/${t.path}`, enc.encode(t.source));
-    const projectHeaders = files.filter((f) => /\.(h|hpp)$/.test(f.path)).map((f) => `${f.path}\n${f.content}`);
+    const projectHeaders = [
+        ...files.filter((f) => /\.(h|hpp)$/.test(f.path)).map((f) => `${f.path}\n${f.content}`),
+        ...includeFiles.map((f) => `include/${f.path}\n${f.content}`),
+    ];
+    for (const f of includeFiles) srcFiles.set(`${m.fs.cwd}/include/${f.path}`, enc.encode(f.content));
     const pchFiles = new Map<string, Uint8Array>();
     if (usePch && gch) {
         pchFiles.set(m.pch!.path, gch);
@@ -562,7 +625,7 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
     // every registry library's files at their virtual paths (one shared file set)
     const regFiles = new Map<string, Uint8Array>();
     for (const l of regLibs) for (const [rel, data] of l.build.files) regFiles.set(`${l.build.root}/${rel}`, data);
-    const regKey = installed.map((p) => p.sha256).sort().join(",");
+    const regKey = [...installed.map((p) => p.sha256), ...[...localPkgs.values()].map((p) => p.sha256)].sort().join(",");
     // The paths depend on the board (`.pio/libdeps/<env>/…`): a pool worker that kept this set
     // from another board's build must not reuse it, so the id names pack and board too.
     if (regFiles.size) tagFileset(regFiles, `registry:${m.packVersion}:${m.id}:${regKey}`);
@@ -578,6 +641,7 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
             for (const mm of text.matchAll(HAS)) if (!queue.includes(mm[2]!)) queue.push(mm[2]!);
         };
         for (const f of files) scan(f.content);
+        for (const f of includeFiles) scan(f.content);
         for (const t of tus) scan(t.source);
         for (const l of usedReg) for (const d of l.build.files.values()) if (d.length < 2_000_000) scan(dec.decode(d));
         for (let i = 0; i < queue.length && i < 400; i++) {
@@ -691,6 +755,7 @@ export async function compileFirmware(request: CompileRequest, opts: CompileOpti
             const asTmpl = t.lang === "cpp" ? m.compile.cpp.as : m.compile.c.as;
             const vars = { SRC: `src/${t.path}`, DUMPBASE: t.path.split("/").pop()!, OBJ: objPath(t), OBJDIR: dirOf(objPath(t)), ASM: `/tmp/tu${i}.s` };
             let argv = expandArgs(withFlags(tmpl, t.lang, (t.lang === "cpp" ? m.compile.cpp : m.compile.c).flagPos), vars, { LIBINC: ldf.includeArgs });
+            argv = withProjectInclude(argv, includeFiles.length > 0);
             if (t.pch && usePch) argv = [...m.pch!.args, ...argv];
             const asArgv = expandArgs(insertAsFlags(asTmpl, flags.as), vars);
             const key = opts.cache === false ? null : await sha256Hex([m.packVersion, m.id, JSON.stringify(argv), JSON.stringify(asArgv), t.source, ...projectHeaders, regKey]);
@@ -1081,4 +1146,17 @@ async function lazyArchives(
     });
     void m;
     return { archives, linked: need.length, fetched: missing.length };
+}
+
+/**
+ * PlatformIO puts the project's include/ before src/ on the project sources' command line
+ * (`-Iinclude -Isrc`), only when the directory exists; libraries never get it.
+ */
+export function withProjectInclude(argv: string[], hasInclude: boolean): string[] {
+    if (!hasInclude) return argv;
+    for (let i = 0; i < argv.length - 1; i++) {
+        if (argv[i] === "-I" && argv[i + 1] === "src") return [...argv.slice(0, i), "-I", "include", ...argv.slice(i)];
+        if (argv[i] === "-Isrc") return [...argv.slice(0, i), "-Iinclude", ...argv.slice(i)];
+    }
+    return argv;
 }

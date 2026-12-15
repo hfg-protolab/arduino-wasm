@@ -14,7 +14,14 @@ import { platformioIni } from "../pack/probe.ts";
 /** The files of a test sketch: test/sketches/<name>.ino or every file of test/sketches/<name>/. */
 export function sketchFiles(sketch: string): Array<{ path: string; content: string }> {
     const dir = join(REPO, "test/sketches", sketch);
-    if (existsSync(dir) && statSync(dir).isDirectory()) return readdirSync(dir).sort().map((f) => ({ path: f, content: readFileSync(join(dir, f), "utf8") }));
+    // a directory sketch: every file, recursively (include/ and lib/ keep their place, see writeProject)
+    const walk = (d: string, rel = ""): Array<{ path: string; content: string }> =>
+        readdirSync(d).sort().flatMap((f) => {
+            const p = join(d, f);
+            const r = rel ? `${rel}/${f}` : f;
+            return statSync(p).isDirectory() ? walk(p, r) : [{ path: r, content: readFileSync(p, "utf8") }];
+        });
+    if (existsSync(dir) && statSync(dir).isDirectory()) return walk(dir);
     return [{ path: `${sketch}.ino`, content: readFileSync(join(REPO, "test/sketches", `${sketch}.ino`), "utf8") }];
 }
 
@@ -22,15 +29,17 @@ export const refDir = (sketch: string, board: string, extraIni: string[] = []) =
 
 /**
  * (Re)writes a PlatformIO project: platformio.ini (plus `extraIni` lines in the env section) and
- * src/ with exactly `files` (a reused project keeps .pio/).
+ * src/ with exactly `files` — those under include/ and lib/ go to the project root, as in
+ * PlatformIO's layout (a reused project keeps .pio/).
  */
 export function writeProject(dir: string, board: string, files: Array<{ path: string; content: string }>, extraIni: string[] = []) {
     const cfg = loadConfig();
     const b = cfg.boards.find((x) => x.id === board);
     if (!b) throw new Error(`board ${board}`);
-    rmSync(join(dir, "src"), { recursive: true, force: true });
+    for (const d of ["src", "include", "lib"]) rmSync(join(dir, d), { recursive: true, force: true });
     for (const f of files) {
-        const p = join(dir, "src", f.path);
+        // PlatformIO's project layout: include/ and lib/ beside src/, everything else in src/
+        const p = /^(include|lib)\//.test(f.path) ? join(dir, f.path) : join(dir, "src", f.path);
         mkdirSync(dirname(p), { recursive: true });
         writeFileSync(p, f.content);
     }
